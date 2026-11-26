@@ -46,5 +46,9 @@ done
 echo ">> 运行 curl API 全流程"
 PYTHON_BIN="$PY" bash examples/api_examples.sh "http://127.0.0.1:$PORT" 2>&1 | tee "$LOG"
 
+echo ">> 运行回听/消声 curl 示例"
+PYTHON_BIN="$PY" bash examples/playback_example.sh "http://127.0.0.1:$PORT" \
+  2>&1 | tee selftest_playback_live.log
+
 echo
-echo ">> 自测完成：pytest 全部通过，curl 流程见 $LOG"
+echo ">> 自测完成：pytest 全部通过，curl 流程见 $LOG 与 selftest_playback_live.log"

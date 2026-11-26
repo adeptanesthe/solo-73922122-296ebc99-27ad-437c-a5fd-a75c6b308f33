@@ -30,7 +30,8 @@ app/
   main.py       # FastAPI 路由：创建/查询/锁定更正，JSON + multipart
   payload.py    # 字段归一化、别名、锁定格式解析、OpenAPI 模型
   audio.py      # PCM16 WAV 校验读取、每转64点重采样、FFT 能量占比
-  solver.py     # O(m²) 动态规划上下界 + 路径还原 + 无解诊断
+  playback.py   # 安静间隔底声平均、循环相位插值扣除、5ms 淡变、PCM16 写出
+  solver.py     # O(m²) 动态规划上下界 + 路径还原 + 转数确定性 DP
   service.py    # 业务编排、三态判定、报告构建、锁定更正事务
   store.py      # 线程安全 JSON 文件持久化 + revision + 拒绝审计
 examples/
@@ -87,6 +88,8 @@ bash selftest.sh
 | `GET  /api/v1/assessments/{id}` | 查询当前报告（被拒绝的更正不会改变它） |
 | `PUT/POST /api/v1/assessments/{id}/locks` | 全量更换人工锁定并重算报告；无解返回 `409`，原报告不变 |
 | `PATCH /api/v1/assessments/{id}` | 同上（PATCH 别名） |
+| `POST /api/v1/assessments/{id}/playback` | 按指定旧版本提取安静间隔底声并返回消声后的 PCM16 WAV |
+| `POST /api/v1/playback` | 同上，但报告编号/版本放在 JSON、表单或 query 中 |
 | `DELETE /api/v1/assessments/{id}/locks` | 解除全部锁定并重算 |
 | `POST /api/v1/assessments/{id}/locks/release` | 解除锁定别名 |
 | `GET  /api/v1/assessments/{id}/revisions[/{rev}]` | 接受过的锁定版本快照 |
@@ -224,7 +227,66 @@ curl -i -X PUT http://localhost:8000/api/v1/assessments/asn_xxxxxxxx/locks \
 随后 `GET /assessments/{id}` 看到的 `revision / lock_map / 上下界` 均未改变；
 `GET /assessments/{id}/audit` 留有本次拒绝记录。
 
-### 5.6 解除锁定
+### 5.7 回听：提取一圈主轴底声并消声
+
+主轴每转一圈的周期声会盖住偶发敲击。回听接口接收**原 WAV**、报告编号、
+报告 `revision`（也接受字段名 `version`）和用户听辨出的
+`quiet_intervals` 安静间隔编号：
+
+```bash
+curl -X POST \
+  http://localhost:8000/api/v1/assessments/asn_xxxxxxxx/revisions/1/playback \
+  -F "audio=@examples/generated/case_order3.wav;type=audio/wav" \
+  -F 'quiet_intervals=[0,2,3,5]' \
+  -D playback_headers.txt \
+  -o playback_case.wav
+```
+
+也可以调用扁平路径，把编号/版本放在表单或 query：
+
+```bash
+curl -X POST http://localhost:8000/api/v1/playback \
+  -F "assessment_id=asn_xxxxxxxx" \
+  -F "revision=1" \
+  -F "audio=@examples/generated/case_order3.wav;type=audio/wav" \
+  -F "quiet_intervals=0" -F "quiet_intervals=2"
+```
+
+处理口径：
+
+1. 重新校验 WAV 必须是 **16 kHz / 单声道 / PCM16**，且样本数必须等于该报告
+   版本 `audio.sample_count`；不是原录音会返回
+   `audio_sample_count_mismatch`。
+2. 按该 `revision` 的总转数、转速差上限和锁定，用前向/后向可达 DP 判断每个
+   间隔是否在**所有可行转法**中都取同一个转数；不逐个枚举转法。
+3. 只有转数唯一的间隔可用于提取底声或消声。`quiet_intervals` 中若包含转数
+   不明的间隔，返回 `quiet_interval_revolution_ambiguous`。
+4. 每个安静间隔按其确定转数把每一圈分别线性插值到 64 个等角度点，所有圈在
+   同一角度取平均；安静间隔的确定转数合计不足 2 圈时返回
+   `not_enough_quiet_revolutions`。
+5. 原采样点相位为 `64·r·n/d mod 64`，循环线性插值出底声并从所有转数确定的
+   间隔扣除。相邻确定间隔合并为连续消声区，两端各对扣除量做 5 ms（80 点）
+   线性淡变；区域短于 10 ms（160 点）时两端各取 `floor(N/2)` 点均分。
+6. 转数不明的间隔、首个脉冲之前和最后一个脉冲点之后的样本原样保留。
+7. 输出同采样率、同样本数的单声道 PCM16 WAV；扣除后超幅样本硬限幅。
+
+响应体直接是 `audio/wav`，并通过 `X-Revision`、`X-Fixed-Intervals`、
+`X-Ambiguous-Intervals`、`X-Denoised-Intervals`、`X-Quiet-Revolutions`
+等响应头给出本次判断摘要。报告改锁后会产生新 `revision`，但显式请求旧
+`revisions/{n}/playback` 仍按旧版本约束回听。
+
+可运行示例（自动建报告、含漏脉冲锁定、回听、改锁后再用旧版本回听）：
+
+```bash
+bash examples/playback_example.sh http://localhost:8000
+```
+
+生成的 `examples/generated/request_missed_pulse.json` 是含漏脉冲锁定
+`[{"interval":1,"missed_pulse":true},{"interval":4,"revolutions":2}]`
+的 JSON/base64 请求例子；字段版模板见
+`examples/missed_pulse_request.example.json`。
+
+### 5.8 解除锁定
 
 ```bash
 curl -X DELETE http://localhost:8000/api/v1/assessments/asn_xxxxxxxx/locks
@@ -286,6 +348,19 @@ S(r) = Σ rᵢ·qᵢ(rᵢ) / Σ rᵢ = Σ rᵢ·qᵢ(rᵢ) / R
 `tests/test_solver.py` 中 40 组随机 m≤9 用例会枚举全部 2^m 转法与 DP 对拍，
 验证上下界数值、回溯指派与漏脉冲序号完全一致。
 
+### 6.4 回听所用的“全可行解转数确定性”
+
+回听不能只比较得分下界/上界两条代表路径：即使两端指派在间隔 i 相同，
+也可能存在第三条可行转法在 i 取另一个 r。`interval_revolution_certainty`
+使用前向/后向可达 DP：
+
+- `prefix[i][r]`：到间隔 i 且 i=r 时，可能的前缀累计转数集合；
+- `suffix[i][r]`：间隔 i=r 时，i..m-1 的可能后缀转数集合；
+- 对每个 `(i,r)` 检查是否存在 `prefix_total + suffix_total - r = R`。
+
+因此可得到每个间隔在**所有可行转法**中的可能转数集合；集合大小为 1 时，
+该间隔才允许用于底声提取/消声。整个判断仍是 DP，不逐个枚举转法。
+
 ---
 
 ## 7. 已实现功能与实测结果
@@ -300,22 +375,34 @@ S(r) = Σ rᵢ·qᵢ(rᵢ) / Σ rᵢ = Σ rᵢ·qᵢ(rᵢ) / R
 - 按转数加权得分；总转数/转速差/锁定三重约束的 DP 上下界与两端漏脉冲间隔；
 - 三态判定（建议排查 / 待核 / 未达标）及边界相等按达标处理；
 - 人工锁定的增改、全量替换、解除；锁定后重算并生成 revision；
+- 回听 API：按指定旧 revision 的总转数/转速差/锁定做前向+后向 DP，识别
+  所有可行转法中转数唯一的间隔；安静间隔折叠为 64 点/圈底声，循环相位
+  插值扣除，连续区两端 5 ms 淡变，不明间隔/脉冲范围外原样保留；
+- 回听输出同采样率、同样本数 PCM16 WAV，超幅限幅；改锁后仍可请求旧版本；
 - 无解更正返回 409 且**拒绝落库修改**，原锁定/原报告/历史版本/审计均可查询；
 - JSON 文件持久化（原子替换写），重启后报告仍可查询；
 - Dockerfile + docker-compose（健康检查 + 命名卷）；
 - Swagger `/docs`；根路径、`/api`、`/api/v1` 三种路由前缀；
 - 字段别名/中文键/data-URL base64/百分数阈值/rps 单位等对接宽容处理。
 
-**实测（2026-11-26，Python 3.11 + FastAPI 0.165 + NumPy 2.4）**
+**最新实测（2026-11-26，Python 3.11 + FastAPI 0.165 + NumPy 2.4.6）**
 
-- `pytest`：**60 passed**，其中 40 组随机用例与暴力枚举完全一致，
-  另有 100 间隔规模/性能、WAV 校验、锁定事务、持久化模型等测试；
-- 真实 uvicorn + curl 九步流程全部符合预期，记录见
+- `pytest`：**99 passed**（原 60 项、新增 19 项回听测试、新增 20 组确定性
+  DP 对拍），其中原有 40 组随机用例与暴力枚举完全一致；新增 20 组随机用例
+  也验证了回听所用的前向/后向确定性 DP 与暴力枚举的每间隔可能转数完全一致；
+- 真实 uvicorn + curl 九步核定流程全部符合预期，记录见
   `selftest_live.log`、`selftest_pytest.log`；
-- 合成 3 阶样本：严格 Δ=30 rpm 唯一还原真实转法 `[1,2,1,1,2,1]`、
-  漏脉冲 `[1,4]`、得分 0.552884 → 建议排查；宽松 Δ=400 rpm 时
-  上下界 `[0.040202, 0.552884]`，两端漏脉冲集合分别为 `[3,5]` 与 `[1,4]`，
-  中点阈值 0.2965 → 待核；
+- 回听示例已在真实 uvicorn 上试跑成功，记录见
+  `selftest_playback_live.log`：严格示例的 6 个间隔均确定为
+  `[1,2,1,1,2,1]`，安静间隔 `[0,2,3,5]` 合计 4 转，输出
+  `16000 Hz / mono / PCM16 / 32000 samples`；安静间隔中部 RMS 约下降
+  8 倍（如间隔 0：5634.8 → 713.0），含敲击的 2 转间隔保留主要异常能量；
+- 同一报告改锁到 revision 2 后，revision 1 的回听仍返回与改锁前逐字节相同
+  的 WAV（示例中 SHA256 一致）；
+- 合成 3 阶样本：HTTP 实测严格 Δ=30 rpm 唯一还原真实转法
+  `[1,2,1,1,2,1]`、漏脉冲 `[1,4]`、得分 `0.5528841309794317` → 建议排查；
+  宽松 Δ=400 rpm 时上下界 `[0.040202, 0.552884]`，两端漏脉冲集合分别为
+  `[3,5]` 与 `[1,4]`，中点阈值 0.2965 → 待核；
 - 无解锁定更正实测 `HTTP 409`，GET 原报告 revision/lock_map/上下界不变，
   `/audit` 记录 1 次拒绝；DELETE 解除后 bounds 复原。
 
@@ -334,3 +421,6 @@ S(r) = Σ rᵢ·qᵢ(rᵢ) / Σ rᵢ = Σ rᵢ·qᵢ(rᵢ) / R
    加窗，可在 `app/audio.py` 一处调整，DP/接口无需改动。
 5. 同一上下界可能存在多个等价最优指派，当前按固定转移顺序返回其中一个
    确定性代表，未枚举全部并列方案（符合“不能逐个枚举转法”的要求）。
+6. 回听底声模型假设间隔内相位随样本线性推进、每圈底声稳定同相；若实际
+   存在明显加/减速或转速相位抖动，需要后续再加入相位扭曲/多次底声加权。
+   当前服务仍不保存原始 WAV，旧 revision 回听时必须再次上传同一原 WAV。

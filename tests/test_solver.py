@@ -13,7 +13,8 @@ import numpy as np
 import pytest
 
 from app.solver import (REV_CHOICES, _diff_within_limit,
-                        average_speed_rpm, score_assignment, solve_bounds)
+                        average_speed_rpm, interval_revolution_certainty,
+                        score_assignment, solve_bounds)
 
 
 def brute_force(lengths, ratios, R, delta, locks):
@@ -93,6 +94,41 @@ def test_dp_matches_brute_force_random(seed):
     assert result.upper_missed == [
         i for i, r in enumerate(result.upper_assignment) if r == 2]
     assert result.lower_score <= result.upper_score + 1e-12
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_certainty_dp_matches_brute_force_random(seed):
+    rng = np.random.default_rng(10_000 + seed)
+    m = int(rng.integers(1, 10))
+    lengths = [int(x) for x in rng.integers(200, 20_000, size=m)]
+    total_revolutions = int(rng.integers(m, 2 * m + 1))
+    delta = float(rng.choice([0.0, 30.0, 120.0, 400.0, 10_000.0]))
+    locks = {}
+    for i in range(m):
+        if rng.random() < 0.2:
+            locks[i] = int(rng.choice([1, 2]))
+
+    ratios = [{1: 0.1, 2: 0.2} for _ in lengths]
+    expected = brute_force(
+        lengths, ratios, total_revolutions, delta, locks)
+    result = interval_revolution_certainty(
+        lengths=lengths, total_revolutions=total_revolutions,
+        speed_diff_limit_rpm=delta, locks=locks)
+
+    if expected is None:
+        assert not result.feasible
+        return
+
+    feasible_assignments = [assignment for _, assignment in expected[2]]
+    assert result.feasible
+    for i in range(m):
+        expected_values = {assignment[i]
+                           for assignment in feasible_assignments}
+        assert result.possible_revolutions[i] == expected_values
+        if len(expected_values) == 1:
+            assert result.fixed_revolutions[i] == next(iter(expected_values))
+        else:
+            assert result.fixed_revolutions[i] is None
 
 
 def test_infeasible_total_revolutions():

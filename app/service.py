@@ -10,7 +10,10 @@ import numpy as np
 
 from .audio import (SAMPLE_RATE, WavValidationError,
                     energy_ratio_for_revs, read_pcm16_wav)
-from .solver import actual_max_speed_diff, solve_bounds
+from .playback import (MIN_TOTAL_QUIET_REVOLUTIONS, build_background,
+                       encode_pcm16_wav, render_playback)
+from .solver import (actual_max_speed_diff,
+                     interval_revolution_certainty, solve_bounds)
 from .store import AssessmentStore
 
 MAX_INTERVALS = 100
@@ -350,6 +353,157 @@ class AssessmentService:
 
     def release_locks(self, assessment_id: str) -> dict[str, Any]:
         return self.change_locks(assessment_id, {})
+
+    # ---------- 回听：旧版本约束下的周期底声扣除 ----------
+
+    @staticmethod
+    def _locks_from_report(report: dict[str, Any]) -> dict[int, int]:
+        lock_map = report.get("lock_map") or {}
+        if lock_map:
+            return {int(k): int(v) for k, v in lock_map.items()}
+        # 防御性兼容：正常报告都有 lock_map。
+        locks: dict[int, int] = {}
+        for item in report.get("locks") or []:
+            if isinstance(item, dict) and "interval" in item:
+                r = item.get("revolutions")
+                if r is None:
+                    r = 2 if item.get("missed_pulse") else 1
+                locks[int(item["interval"])] = int(r)
+        return locks
+
+    def create_playback(self, *, assessment_id: str,
+                        wav_bytes: bytes,
+                        quiet_intervals: list[int],
+                        revision: int | None = None) -> dict[str, Any]:
+        record = self.store.get(assessment_id)
+        if record is None:
+            raise ServiceError(404, "assessment_not_found",
+                               f"找不到核定报告 {assessment_id}。")
+
+        if revision is None:
+            report = record["current"]
+        else:
+            report = next(
+                (item for item in record.get("revisions", [])
+                 if int(item.get("revision", -1)) == int(revision)),
+                None)
+            if report is None:
+                available = [item.get("revision")
+                             for item in record.get("revisions", [])]
+                raise ServiceError(
+                    404, "revision_not_found",
+                    f"报告 {assessment_id} 不存在 revision {revision}。",
+                    {"available_revisions": available})
+
+        try:
+            samples = read_pcm16_wav(wav_bytes)
+        except WavValidationError as exc:
+            raise ServiceError(422, exc.code, exc.message) from exc
+
+        audio_meta = report.get("audio") or {}
+        expected_count = audio_meta.get("sample_count")
+        if expected_count is None:
+            expected_count = report.get("sample_count")
+        if expected_count is not None and samples.size != int(expected_count):
+            raise ServiceError(
+                422, "audio_sample_count_mismatch",
+                "上传 WAV 的样本数与该核定版本记录不一致，疑似不是原录音。",
+                {"expected_sample_count": int(expected_count),
+                 "actual_sample_count": int(samples.size),
+                 "assessment_id": assessment_id,
+                 "revision": report.get("revision")})
+
+        expected_rate = int(report.get(
+            "sample_rate_hz", audio_meta.get("sample_rate_hz", SAMPLE_RATE)))
+        if expected_rate != SAMPLE_RATE:
+            raise ServiceError(
+                422, "audio_sample_rate_mismatch",
+                "该核定版本记录的采样率与回听服务支持的 PCM16 格式不一致。",
+                {"expected_sample_rate_hz": expected_rate,
+                 "supported_sample_rate_hz": SAMPLE_RATE})
+
+        pulses = validate_pulses(
+            [int(p) for p in report.get("pulse_samples", [])], samples.size)
+        m = len(pulses) - 1
+        lengths = [pulses[i + 1] - pulses[i] for i in range(m)]
+        locks = self._locks_from_report(report)
+
+        certainty = interval_revolution_certainty(
+            lengths=lengths,
+            total_revolutions=int(report["total_revolutions"]),
+            speed_diff_limit_rpm=float(report["speed_diff_limit_rpm"]),
+            locks=locks,
+            sample_rate=SAMPLE_RATE)
+        if not certainty.feasible:
+            raise ServiceError(
+                409, certainty.reason_code or "revision_not_feasible",
+                certainty.reason or "该版本的约束不存在可行转法。",
+                {"assessment_id": assessment_id,
+                 "revision": report.get("revision"),
+                 **certainty.diagnostics})
+
+        fixed = certainty.fixed_revolutions
+        possible_json = [sorted(values)
+                         for values in certainty.possible_revolutions]
+
+        quiet = sorted({int(i) for i in quiet_intervals})
+        for i in quiet:
+            if i < 0 or i >= m:
+                raise ServiceError(
+                    422, "quiet_interval_out_of_range",
+                    f"安静间隔序号 {i} 不存在：共有 {m} 个间隔"
+                    f"（合法序号 0~{m - 1}）。",
+                    {"interval_count": m,
+                     "valid_interval_indices": list(range(m))})
+            if fixed[i] is None:
+                raise ServiceError(
+                    422, "quiet_interval_revolution_ambiguous",
+                    f"安静间隔 {i} 在该版本的所有可行转法中转数不唯一，"
+                    "不能用于提取底声。",
+                    {"interval": i,
+                     "possible_revolutions": possible_json[i],
+                     "fixed_revolutions": fixed})
+
+        quiet_revolutions = sum(int(fixed[i]) for i in quiet)
+        if quiet_revolutions < MIN_TOTAL_QUIET_REVOLUTIONS:
+            raise ServiceError(
+                422, "not_enough_quiet_revolutions",
+                "安静间隔合计不足两圈，无法稳定提取一圈底声。",
+                {"quiet_intervals": quiet,
+                 "quiet_revolutions": quiet_revolutions,
+                 "minimum_revolutions": MIN_TOTAL_QUIET_REVOLUTIONS,
+                 "fixed_revolutions": fixed})
+
+        background, built_quiet_revolutions = build_background(
+            samples, pulses, fixed, quiet)
+        if built_quiet_revolutions != quiet_revolutions:  # 防御性一致性检查
+            raise ServiceError(
+                500, "playback_background_error",
+                "底声圈数统计不一致。")
+
+        denoised_samples, denoised_intervals, regions = render_playback(
+            samples, pulses, fixed, background)
+        wav_bytes = encode_pcm16_wav(denoised_samples, SAMPLE_RATE)
+
+        return {
+            "assessment_id": assessment_id,
+            "revision": int(report["revision"]),
+            "sample_rate_hz": SAMPLE_RATE,
+            "sample_count": int(samples.size),
+            "wav_bytes": wav_bytes,
+            "processed_samples": denoised_samples,
+            "background": background,
+            "quiet_intervals": quiet,
+            "quiet_revolutions": quiet_revolutions,
+            "fixed_revolutions": fixed,
+            "possible_revolutions": possible_json,
+            "ambiguous_intervals": [
+                i for i, r in enumerate(fixed) if r is None],
+            "denoised_intervals": denoised_intervals,
+            "regions": regions,
+            "fade_duration_ms_each_end": 5,
+            "points_per_revolution": 64,
+        }
 
     # ---------- 查询 ----------
 

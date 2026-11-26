@@ -69,6 +69,21 @@ class BoundsResult:
     diagnostics: dict = field(default_factory=dict)
 
 
+@dataclass
+class RevolutionCertainty:
+    """各间隔在全部可行转法中的转数确定性。"""
+
+    feasible: bool
+    # fixed_revolutions[i] 为唯一可能转数；不唯一/无解时为 None。
+    fixed_revolutions: list[int | None]
+    # possible_revolutions[i] 为该间隔所有仍可出现在完整可行解中的转数。
+    possible_revolutions: list[set[int]]
+    reason_code: str | None = None
+    reason: str | None = None
+    min_required_speed_diff_limit_rpm: float | None = None
+    diagnostics: dict = field(default_factory=dict)
+
+
 def _edge_diff(speed: list[dict[int, float]], i: int,
                prev_r: int, r: int) -> float:
     """间隔 i-1（prev_r 转）与间隔 i（r 转）的平均转速差。"""
@@ -209,6 +224,127 @@ def actual_max_speed_diff(assignment: list[int],
     for i in range(1, len(assignment)):
         worst = max(worst, _edge_diff(speed, i, assignment[i - 1], assignment[i]))
     return worst
+
+
+def interval_revolution_certainty(
+        *,
+        lengths: list[int],
+        total_revolutions: int,
+        speed_diff_limit_rpm: float,
+        locks: dict[int, int],
+        sample_rate: int = SAMPLE_RATE) -> RevolutionCertainty:
+    """用前向/后向可达 DP 判断每个间隔是否在所有可行转法中转数相同。
+
+    这里不枚举 ``2**m`` 个转法。前向状态保存“到间隔 i、末尾 r、累计 t 转”
+    是否可达；后向状态保存“从间隔 i 开始且 i=r 时，后缀总转数 u”是否可达。
+    对每个 ``(i, r)`` 拼接前缀和后缀，即可判断 r 是否能出现在某个完整可行解中。
+    """
+    m = len(lengths)
+    if m == 0:
+        return RevolutionCertainty(
+            False, [], [], reason_code="no_intervals",
+            reason="至少需要 1 个间隔才能判断转数确定性。")
+
+    speed = [{r: average_speed_rpm(d, r, sample_rate) for r in REV_CHOICES}
+             for d in lengths]
+
+    min_total = sum(locks.get(i, 1) for i in range(m))
+    max_total = sum(locks.get(i, 2) for i in range(m))
+    minimax = _minimax_speed_diff(m, total_revolutions, locks, speed)
+    count_possible = min_total <= total_revolutions <= max_total
+
+    def infeasible(reason_code: str, reason: str,
+                   diagnostics: dict | None = None) -> RevolutionCertainty:
+        return RevolutionCertainty(
+            False,
+            fixed_revolutions=[None] * m,
+            possible_revolutions=[set() for _ in range(m)],
+            reason_code=reason_code,
+            reason=reason,
+            min_required_speed_diff_limit_rpm=minimax,
+            diagnostics=diagnostics or {})
+
+    if not count_possible or minimax is None:
+        return infeasible(
+            "incompatible_total_revolutions_or_locks",
+            "总转数与间隔数、人工锁定不相容。",
+            {"minimum_possible_total_revolutions": min_total,
+             "maximum_possible_total_revolutions": max_total})
+
+    allowed: list[tuple[int, ...]] = []
+    for i in range(m):
+        locked_r = locks.get(i)
+        allowed.append(tuple(r for r in REV_CHOICES
+                             if locked_r is None or locked_r == r))
+
+    # prefix[i][r]：处理 0..i，且间隔 i=r 时，可能的前缀累计转数集合。
+    prefix: list[dict[int, set[int]]] = [
+        {r: set() for r in REV_CHOICES} for _ in range(m)]
+    for r in allowed[0]:
+        if r <= total_revolutions:
+            prefix[0][r].add(r)
+
+    for i in range(1, m):
+        for r in allowed[i]:
+            totals: set[int] = set()
+            for prev_r in allowed[i - 1]:
+                if not _diff_within_limit(
+                        _edge_diff(speed, i, prev_r, r),
+                        speed_diff_limit_rpm):
+                    continue
+                for prev_total in prefix[i - 1][prev_r]:
+                    total = prev_total + r
+                    if total <= total_revolutions:
+                        totals.add(total)
+            prefix[i][r] = totals
+
+    if not any(total_revolutions in prefix[m - 1][r]
+               for r in allowed[m - 1]):
+        return infeasible(
+            "speed_diff_limit_too_strict",
+            "在满足总转数与人工锁定的转法中，没有能通过转速差上限约束的转法。",
+            {"minimum_achievable_max_speed_diff_rpm": minimax,
+             "submitted_speed_diff_limit_rpm": speed_diff_limit_rpm})
+
+    # suffix[i][r]：间隔 i=r 时，i..m-1 后缀可能的总转数集合（含 r）。
+    suffix: list[dict[int, set[int]]] = [
+        {r: set() for r in REV_CHOICES} for _ in range(m)]
+    for r in allowed[m - 1]:
+        suffix[m - 1][r].add(r)
+
+    for i in range(m - 2, -1, -1):
+        for r in allowed[i]:
+            totals = set()
+            for next_r in allowed[i + 1]:
+                diff = abs(speed[i][r] - speed[i + 1][next_r])
+                if not _diff_within_limit(diff, speed_diff_limit_rpm):
+                    continue
+                for next_total in suffix[i + 1][next_r]:
+                    total = r + next_total
+                    if total <= total_revolutions:
+                        totals.add(total)
+            suffix[i][r] = totals
+
+    possible: list[set[int]] = []
+    fixed: list[int | None] = []
+    for i in range(m):
+        values: set[int] = set()
+        for r in allowed[i]:
+            for suffix_total in suffix[i][r]:
+                # 前缀和后缀都把间隔 i 的 r 计算了一次，因此拼接时减去 r。
+                prefix_total_needed = (
+                    total_revolutions - suffix_total + r)
+                if prefix_total_needed in prefix[i][r]:
+                    values.add(r)
+                    break
+        possible.append(values)
+        fixed.append(next(iter(values)) if len(values) == 1 else None)
+
+    return RevolutionCertainty(
+        feasible=True,
+        fixed_revolutions=fixed,
+        possible_revolutions=possible,
+        min_required_speed_diff_limit_rpm=minimax)
 
 
 def solve_bounds(*,

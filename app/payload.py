@@ -46,6 +46,19 @@ AUDIO_B64_KEYS = ("audio_wav_base64", "wav_base64", "audio_base64",
                   "wav", "audio")
 AUDIO_FILE_PARTS = ("audio", "wav", "file", "audio_file", "wav_file")
 
+PLAYBACK_ID_KEYS = ("assessment_id", "report_id", "assessmentId",
+                    "reportId", "id", "核定报告编号", "报告编号", "编号")
+PLAYBACK_REVISION_KEYS = ("revision", "revision_id", "rev", "version",
+                          "report_revision", "report_version",
+                          "版本", "核定版本", "版本号")
+QUIET_INTERVAL_KEYS = (
+    "quiet_intervals", "quiet_interval", "quiet_interval_indices",
+    "quiet_interval_indexes", "quiet_interval_numbers",
+    "quiet_interval_ids", "quiet_interval_list", "quiet_index_list",
+    "quiet_indices", "quiet_ids", "quiet", "silent_intervals",
+    "quietIntervalIndices", "quietIntervalIds",
+    "安静间隔编号", "安静间隔序号", "安静间隔")
+
 
 class PayloadError(ValueError):
     """请求字段无法解析。"""
@@ -222,6 +235,77 @@ def _parse_index_list(raw: Any) -> list[int]:
         raise PayloadError("invalid_interval_list",
                            "间隔序号数组必须是列表或 JSON 数组字符串。")
     return [_as_int(v, "interval_index") for v in raw]
+
+
+def parse_quiet_intervals(raw: Any) -> list[int]:
+    """解析安静间隔编号，兼容数组、逗号字符串和 ``{"interval": i}`` 项。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return [_as_int(raw, "quiet_intervals")]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("[") or text.startswith("{"):
+            raw = coerce_jsonish(text, "quiet_intervals")
+        elif "," in text:
+            raw = [part.strip() for part in text.split(",") if part.strip()]
+        else:
+            return [_as_int(text, "quiet_intervals")]
+    if isinstance(raw, dict):
+        # 兼容 {"0": true, "2": true} 或 {"indices": [0, 2]} 形式。
+        if any(key in raw for key in (
+                "indices", "interval_indices", "ids", "interval_ids", "list")):
+            for key in ("indices", "interval_indices", "ids",
+                        "interval_ids", "list"):
+                if raw.get(key) is not None:
+                    return parse_quiet_intervals(raw[key])
+        result = []
+        for key, value in raw.items():
+            if isinstance(value, bool) and not value:
+                continue
+            result.append(_as_int(key, "quiet_intervals"))
+        return result
+    if not isinstance(raw, (list, tuple)):
+        raise PayloadError(
+            "invalid_quiet_intervals",
+            "quiet_intervals 必须是间隔序号数组、单个序号或逗号分隔字符串。")
+
+    result: list[int] = []
+    for item in raw:
+        if isinstance(item, dict):
+            value = item.get(
+                "interval",
+                item.get("index", item.get("id", item.get("i"))))
+            if value is None:
+                raise PayloadError(
+                    "invalid_quiet_intervals",
+                    f"无法识别的安静间隔项：{item!r}")
+        else:
+            value = item
+        result.append(_as_int(value, "quiet_intervals"))
+    return result
+
+
+def parse_playback_fields(raw: dict[str, Any],
+                          *,
+                          assessment_id: str | None = None
+                          ) -> tuple[str, int | None, list[int]]:
+    """从 JSON/表单/查询参数中提取回听三要素。"""
+    report_id = assessment_id or _lookup(raw, PLAYBACK_ID_KEYS)
+    if report_id is None or str(report_id).strip() == "":
+        raise PayloadError(
+            "missing_assessment_id",
+            "缺少核定报告编号 assessment_id/report_id。")
+    report_id = str(report_id).strip()
+
+    revision_raw = _lookup(raw, PLAYBACK_REVISION_KEYS)
+    revision = None if revision_raw is None else _as_int(
+        revision_raw, "revision")
+    if revision is not None and revision < 1:
+        raise PayloadError("invalid_revision", "revision 必须为正整数。")
+
+    quiet = parse_quiet_intervals(_lookup(raw, QUIET_INTERVAL_KEYS))
+    return report_id, revision, quiet
 
 
 def normalize_request(raw: dict[str, Any]) -> dict[str, Any]:

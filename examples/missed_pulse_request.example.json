@@ -1,0 +1,18 @@
+{
+  "_comment": "含漏脉冲的核定请求例子。interval 1 和 4 是 2 转间隔（漏了一个脉冲）；实际调用时把 AUDIO_WAV_BASE64 替换为 examples/generated/case_order3.wav 的 base64，或直接使用 playback_example.sh 的 multipart curl。",
+  "audio_wav_base64": "AUDIO_WAV_BASE64",
+  "pulse_samples": [0, 4000, 12000, 16000, 20000, 28000, 32000],
+  "total_revolutions": 8,
+  "speed_diff_limit_rpm": 30,
+  "order": 3,
+  "threshold": 0.5,
+  "locks": [
+    {"interval": 1, "missed_pulse": true},
+    {"interval": 4, "revolutions": 2}
+  ],
+  "playback": {
+    "revision": 1,
+    "quiet_intervals": [0, 2, 3, 5],
+    "endpoint": "POST /api/v1/assessments/{assessment_id}/revisions/1/playback"
+  }
+}

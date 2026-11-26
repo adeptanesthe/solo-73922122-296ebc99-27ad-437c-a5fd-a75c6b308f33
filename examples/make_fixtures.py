@@ -113,12 +113,31 @@ def main() -> None:
     strict_req = payload(30.0, 0.5)
     loose_req = payload(400.0, mid_threshold)
 
+    # 显式标出两个漏脉冲间隔（r=2）的可运行 JSON 请求示例。
+    missed_pulse_req = payload(30.0, 0.5)
+    missed_pulse_req["locks"] = [
+        {"interval": 1, "missed_pulse": True},
+        {"interval": 4, "revolutions": 2},
+    ]
+    playback_template = {
+        "assessment_id": "asn_FROM_CREATE_RESPONSE",
+        "revision": 1,
+        "quiet_intervals": [0, 2, 3, 5],
+        "audio_wav_base64": b64,
+    }
+
     with open(os.path.join(OUT_DIR, "request_strict.json"), "w",
               encoding="utf-8") as fh:
         json.dump(strict_req, fh, ensure_ascii=False)
     with open(os.path.join(OUT_DIR, "request_loose.json"), "w",
               encoding="utf-8") as fh:
         json.dump(loose_req, fh, ensure_ascii=False)
+    with open(os.path.join(OUT_DIR, "request_missed_pulse.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump(missed_pulse_req, fh, ensure_ascii=False)
+    with open(os.path.join(OUT_DIR, "request_playback_template.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump(playback_template, fh, ensure_ascii=False, indent=2)
 
     meta = {
         "wav_path": wav_path,

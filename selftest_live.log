@@ -23,12 +23,12 @@ score_lower = 0.5528841309794317
 score_upper = 0.5528841309794317
 missed @lower = [1, 4]
 missed @upper = [1, 4]
-assessment_id = asn_3549339c898043c9
+assessment_id = asn_4cdf2d53c9c947fb
 
 ------------------------------------------------------------
 ==[3] JSON(base64) 创建宽松约束核定（阈值取中点，应：待核）==
 HTTP 201
-assessment_id = asn_daa8eb86857b40e9
+assessment_id = asn_3e26c158750d4b8d
 status = pending_verification / 待核
 bounds = [0.040202, 0.552884], threshold = 0.2965
 lower end: missed = [3, 5] assignment = [1, 1, 1, 2, 1, 2]
@@ -67,11 +67,11 @@ bounds = [0.040202, 0.552884]
 ------------------------------------------------------------
 ==[9] 修订历史 / 拒绝审计 / 列表 ==
 {
-    "assessment_id": "asn_daa8eb86857b40e9",
+    "assessment_id": "asn_3e26c158750d4b8d",
     "revisions": [
         {
             "revision": 1,
-            "updated_at": "2026-11-26T03:32:08.971757+00:00",
+            "updated_at": "2026-11-26T12:44:01.128053+00:00",
             "locks": [],
             "score_lower": 0.04020163531671734,
             "score_upper": 0.5528841309794317,
@@ -79,7 +79,7 @@ bounds = [0.040202, 0.552884]
         },
         {
             "revision": 2,
-            "updated_at": "2026-11-26T03:32:09.106954+00:00",
+            "updated_at": "2026-11-26T12:44:01.262075+00:00",
             "locks": [
                 {
                     "interval": 0,
@@ -118,7 +118,7 @@ bounds = [0.040202, 0.552884]
         },
         {
             "revision": 3,
-            "updated_at": "2026-11-26T03:32:09.245350+00:00",
+            "updated_at": "2026-11-26T12:44:01.400146+00:00",
             "locks": [],
             "score_lower": 0.04020163531671734,
             "score_upper": 0.5528841309794317,
